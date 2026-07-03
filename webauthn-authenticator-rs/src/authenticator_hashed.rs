@@ -15,7 +15,8 @@ use webauthn_rs_proto::{
 
 #[cfg(any(all(doc, not(doctest)), feature = "ctap2"))]
 use crate::ctap2::commands::{
-    GetAssertionRequest, GetAssertionResponse, MakeCredentialRequest, MakeCredentialResponse,
+    GetAssertionRequest, GetAssertionResponse, GetAssertionUser, MakeCredentialRequest,
+    MakeCredentialResponse,
 };
 use crate::error::WebauthnCError;
 #[cfg(any(all(doc, not(doctest)), feature = "crypto"))]
@@ -205,6 +206,11 @@ pub fn perform_auth_with_request(
         }),
         auth_data: Some(cred.response.authenticator_data),
         signature: Some(cred.response.signature),
+        user: cred.response.user_handle.map(|id| GetAssertionUser {
+            id,
+            name: None,
+            display_name: None,
+        }),
         number_of_credentials: None,
         user_selected: None,
         large_blob_key: None,

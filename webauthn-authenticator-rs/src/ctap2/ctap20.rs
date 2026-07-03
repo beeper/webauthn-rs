@@ -675,6 +675,7 @@ impl<T: Token, U: UiCallback> AuthenticatorBackendHashedClientData
             .credential
             .map(|c| c.type_)
             .ok_or(WebauthnCError::Cbor)?;
+        let user_handle = ret.user.map(|user| user.id);
         let signature = ret.signature.ok_or(WebauthnCError::Cbor)?;
         let authenticator_data = ret.auth_data.ok_or(WebauthnCError::Cbor)?;
 
@@ -685,8 +686,7 @@ impl<T: Token, U: UiCallback> AuthenticatorBackendHashedClientData
                 authenticator_data,
                 client_data_json: Vec::default(),
                 signature,
-                // TODO
-                user_handle: None,
+                user_handle,
             },
             // TODO
             extensions: AuthenticationExtensionsClientOutputs::default(),
