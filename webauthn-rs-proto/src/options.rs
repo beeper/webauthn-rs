@@ -348,6 +348,15 @@ pub struct AllowCredentials {
     pub transports: Option<Vec<AuthenticatorTransport>>,
 }
 
+/// Relying parties compare the signed origin with the serialization of their origin, which has no
+/// path: `https://example.com`, where a `Url` would serialize as `https://example.com/`.
+fn serialize_origin<S: serde::Serializer>(
+    origin: &url::Url,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&origin.origin().ascii_serialization())
+}
+
 /// The data collected and hashed in the operation.
 /// <https://www.w3.org/TR/webauthn-2/#dictdef-collectedclientdata>
 #[serde_as]
@@ -360,13 +369,14 @@ pub struct CollectedClientData {
     #[serde_as(as = "IfIsHumanReadable<Base64<UrlSafe, Unpadded>>")]
     pub challenge: Vec<u8>,
     /// The rp origin as the browser understood it.
+    #[serde(serialize_with = "serialize_origin")]
     pub origin: url::Url,
     /// The inverse of the sameOriginWithAncestors argument value that was
     /// passed into the internal method.
     #[serde(rename = "crossOrigin", skip_serializing_if = "Option::is_none")]
     pub cross_origin: Option<bool>,
     /// tokenBinding.
-    #[serde(rename = "tokenBinding")]
+    #[serde(rename = "tokenBinding", skip_serializing_if = "Option::is_none")]
     pub token_binding: Option<TokenBinding>,
     /// This struct be extended, so it's important to be tolerant of unknown
     /// keys.
@@ -442,5 +452,26 @@ mod test {
                 serde_json::from_str(s).expect("Unable to parse transport")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod collected_client_data_tests {
+    use super::*;
+
+    #[test]
+    fn serializes_like_a_browser() {
+        let data = CollectedClientData {
+            type_: "webauthn.get".to_string(),
+            challenge: vec![1, 2, 3],
+            origin: url::Url::parse("https://accounts.google.com").unwrap(),
+            cross_origin: None,
+            token_binding: None,
+            unknown_keys: Default::default(),
+        };
+        assert_eq!(
+            serde_json::to_string(&data).unwrap(),
+            r#"{"type":"webauthn.get","challenge":"AQID","origin":"https://accounts.google.com"}"#
+        );
     }
 }
