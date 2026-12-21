@@ -3,7 +3,7 @@ use crate::prelude::WebauthnCError;
 use std::pin::Pin;
 use webauthn_rs_proto::{AllowCredentials, AuthenticatorTransport, PublicKeyCredentialDescriptor};
 
-use super::WinWrapper;
+use super::{Win10, WinWrapper};
 
 use windows::{
     core::HSTRING,
@@ -19,18 +19,25 @@ use windows::{
 // https://github.com/microsoft/windows-rs/issues/2049
 /// [windows::Win32::Networking::WindowsWebServices::WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY]
 const CREDENTIAL_TYPE_PUBLIC_KEY: &HSTRING = w!("public-key");
+const WEBAUTHN_CTAP_TRANSPORT_HYBRID: u32 = 0x0000_0020;
 
 /// Converts an [AuthenticatorTransport] into a value for
 /// [WEBAUTHN_CREDENTIAL_EX::dwTransports]
-fn transport_to_native(transport: &AuthenticatorTransport) -> u32 {
+fn transport_to_native(transport: &AuthenticatorTransport, supports_hybrid: bool) -> u32 {
     match transport {
         AuthenticatorTransport::Ble => WEBAUTHN_CTAP_TRANSPORT_BLE,
         AuthenticatorTransport::Internal => WEBAUTHN_CTAP_TRANSPORT_INTERNAL,
         AuthenticatorTransport::Nfc => WEBAUTHN_CTAP_TRANSPORT_NFC,
         AuthenticatorTransport::Test => WEBAUTHN_CTAP_TRANSPORT_TEST,
         AuthenticatorTransport::Usb => WEBAUTHN_CTAP_TRANSPORT_USB,
-        // This transport has not platform equivalent on windows, mask to 0.
-        AuthenticatorTransport::Hybrid | AuthenticatorTransport::Unknown => 0,
+        AuthenticatorTransport::Hybrid => {
+            if supports_hybrid {
+                WEBAUTHN_CTAP_TRANSPORT_HYBRID
+            } else {
+                0
+            }
+        }
+        AuthenticatorTransport::Unknown => 0,
     }
 }
 
@@ -52,15 +59,24 @@ pub fn native_to_transports(t: u32) -> Vec<AuthenticatorTransport> {
     if t & WEBAUTHN_CTAP_TRANSPORT_USB != 0 {
         o.push(AuthenticatorTransport::Usb);
     }
+    if t & WEBAUTHN_CTAP_TRANSPORT_HYBRID != 0 {
+        o.push(AuthenticatorTransport::Hybrid);
+    }
     o
 }
 
 /// Converts a [`Vec<AuthenticatorTransport>`] into a value for
 /// [WEBAUTHN_CREDENTIAL_EX::dwTransports]
-fn transports_to_bitmask(transports: &Option<Vec<AuthenticatorTransport>>) -> u32 {
+fn transports_to_bitmask(
+    transports: &Option<Vec<AuthenticatorTransport>>,
+    supports_hybrid: bool,
+) -> u32 {
     match transports {
         None => 0,
-        Some(transports) => transports.iter().map(transport_to_native).sum(),
+        Some(transports) => transports
+            .iter()
+            .map(|t| transport_to_native(t, supports_hybrid))
+            .fold(0, |acc, t| acc | t),
     }
 }
 
@@ -69,8 +85,8 @@ fn transports_to_bitmask(transports: &Option<Vec<AuthenticatorTransport>>) -> u3
 pub struct WinCredentialList {
     /// Native structure, which points to everything else here.
     pub(crate) native: WEBAUTHN_CREDENTIAL_LIST,
-    /// Pointer to _l, because [WEBAUTHN_CREDENTIAL_LIST::ppCredentials] is a double-pointer.
-    _p: *const WEBAUTHN_CREDENTIAL_EX,
+    /// Pointers to elements in _l for [WEBAUTHN_CREDENTIAL_LIST::ppCredentials].
+    _ptrs: Vec<*mut WEBAUTHN_CREDENTIAL_EX>,
     /// List of credentials
     _l: Vec<WEBAUTHN_CREDENTIAL_EX>,
     /// List of credential IDs, referenced by [WEBAUTHN_CREDENTIAL_EX::pbId]
@@ -81,7 +97,7 @@ pub struct WinCredentialList {
 trait CredentialType: std::fmt::Debug {
     fn type_(&self) -> String;
     fn id(&self) -> Vec<u8>;
-    fn transports(&self) -> u32;
+    fn transports(&self, supports_hybrid: bool) -> u32;
 }
 
 impl CredentialType for PublicKeyCredentialDescriptor {
@@ -91,8 +107,8 @@ impl CredentialType for PublicKeyCredentialDescriptor {
     fn id(&self) -> Vec<u8> {
         self.id.clone()
     }
-    fn transports(&self) -> u32 {
-        transports_to_bitmask(&self.transports)
+    fn transports(&self, supports_hybrid: bool) -> u32 {
+        transports_to_bitmask(&self.transports, supports_hybrid)
     }
 }
 
@@ -103,8 +119,8 @@ impl CredentialType for AllowCredentials {
     fn id(&self) -> Vec<u8> {
         self.id.clone()
     }
-    fn transports(&self) -> u32 {
-        transports_to_bitmask(&self.transports)
+    fn transports(&self, supports_hybrid: bool) -> u32 {
+        transports_to_bitmask(&self.transports, supports_hybrid)
     }
 }
 
@@ -120,58 +136,42 @@ impl<T: CredentialType> WinWrapper<Vec<T>> for WinCredentialList {
             }
         }
 
-        let len = credentials.len();
-        let res = Self {
-            native: Default::default(),
-            _p: std::ptr::null(),
-            _l: Vec::with_capacity(len),
-            _ids: credentials.iter().map(|c| c.id()).collect(),
-        };
+        let supports_hybrid = Win10::supports_cable();
+        let mut ids: Vec<Vec<u8>> = credentials.iter().map(|c| c.id()).collect();
+        let mut l: Vec<WEBAUTHN_CREDENTIAL_EX> = credentials
+            .iter()
+            .zip(ids.iter_mut())
+            .map(|(credential, id)| WEBAUTHN_CREDENTIAL_EX {
+                dwVersion: WEBAUTHN_CREDENTIAL_EX_CURRENT_VERSION,
+                cbId: id.len() as u32,
+                pbId: if id.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    id.as_mut_ptr()
+                },
+                pwszCredentialType: CREDENTIAL_TYPE_PUBLIC_KEY.into(),
+                dwTransports: credential.transports(supports_hybrid),
+            })
+            .collect();
 
-        // Box the struct so it doesn't move.
-        let mut boxed = Box::pin(res);
-
-        // Put in all the "native" values
-        unsafe {
-            let mut_ref: Pin<&mut Self> = Pin::as_mut(&mut boxed);
-            let mut_ptr = Pin::get_unchecked_mut(mut_ref);
-            let l = &mut mut_ptr._l;
-            let l_ptr = l.as_mut_ptr();
-            for (i, credential) in credentials.iter().enumerate() {
-                let id = &mut mut_ptr._ids[i];
-                *l_ptr.add(i) = WEBAUTHN_CREDENTIAL_EX {
-                    dwVersion: WEBAUTHN_CREDENTIAL_EX_CURRENT_VERSION,
-                    cbId: id.len() as u32,
-                    pbId: id.as_mut_ptr() as *mut _,
-                    pwszCredentialType: CREDENTIAL_TYPE_PUBLIC_KEY.into(),
-                    dwTransports: credential.transports(),
-                };
-            }
-
-            l.set_len(len);
-        }
-
-        // Add a pointer to the pointer...
-        let p = boxed._l.as_ptr();
-        unsafe {
-            let mut_ref: Pin<&mut Self> = Pin::as_mut(&mut boxed);
-            Pin::get_unchecked_mut(mut_ref)._p = p;
-        }
+        let mut ptrs: Vec<*mut WEBAUTHN_CREDENTIAL_EX> =
+            l.iter_mut().map(|cred| cred as *mut _).collect();
 
         let native = WEBAUTHN_CREDENTIAL_LIST {
-            cCredentials: len as u32,
-            ppCredentials: std::ptr::addr_of_mut!(boxed._p) as *mut *mut _,
+            cCredentials: ptrs.len() as u32,
+            ppCredentials: if ptrs.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                ptrs.as_mut_ptr()
+            },
         };
 
-        // Drop in the native struct
-        unsafe {
-            let mut_ref: Pin<&mut Self> = Pin::as_mut(&mut boxed);
-            Pin::get_unchecked_mut(mut_ref).native = native;
-        }
-
-        // trace!(?boxed.native);
-
-        Ok(boxed)
+        Ok(Box::pin(Self {
+            native,
+            _ptrs: ptrs,
+            _l: l,
+            _ids: ids,
+        }))
     }
 
     fn native_ptr(&self) -> &WEBAUTHN_CREDENTIAL_LIST {
