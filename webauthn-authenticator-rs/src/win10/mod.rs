@@ -129,10 +129,9 @@ impl AuthenticatorBackend for Win10 {
         let clientdata =
             WinClientData::new(creation_to_clientdata(origin, options.challenge.clone()))?;
 
-        let mut exclude_credentials = if let Some(e) = options.exclude_credentials {
-            Some(WinCredentialList::new(e)?)
-        } else {
-            None
+        let mut exclude_credentials = match options.exclude_credentials {
+            Some(e) if !e.is_empty() => Some(WinCredentialList::new(e)?),
+            _ => None,
         };
         let extensions = match options.extensions {
             Some(e) => WinExtensionsRequest::new(e)?,
@@ -146,7 +145,7 @@ impl AuthenticatorBackend for Win10 {
             // Superceded by pExcludeCredentialList for v3 (API v1, baseline)
             CredentialList: WEBAUTHN_CREDENTIALS {
                 cCredentials: 0,
-                pCredentials: [].as_mut_ptr(),
+                pCredentials: std::ptr::null_mut(),
             },
             Extensions: *extensions.native_ptr(),
             dwAuthenticatorAttachment: attachment_to_native(
@@ -259,7 +258,11 @@ impl AuthenticatorBackend for Win10 {
         let rp_id: HSTRING = options.rp_id.clone().into();
         let clientdata = WinClientData::new(get_to_clientdata(origin, options.challenge.clone()))?;
 
-        let mut allow_credentials = WinCredentialList::new(options.allow_credentials)?;
+        let mut allow_credentials = if options.allow_credentials.is_empty() {
+            None
+        } else {
+            Some(WinCredentialList::new(options.allow_credentials)?)
+        };
 
         let app_id: Option<HSTRING> = options
             .extensions
@@ -299,7 +302,7 @@ impl AuthenticatorBackend for Win10 {
             // Supersceded by pAllowCredentialList in v4 (API v1, baseline)
             CredentialList: WEBAUTHN_CREDENTIALS {
                 cCredentials: 0,
-                pCredentials: [].as_mut_ptr(),
+                pCredentials: std::ptr::null_mut(),
             },
             // Extensions: *extensions.native_ptr(),
             Extensions: Default::default(),
@@ -314,7 +317,10 @@ impl AuthenticatorBackend for Win10 {
             },
             pbU2fAppId: std::ptr::addr_of_mut!(app_id_used),
             pCancellationId: std::ptr::null_mut(),
-            pAllowCredentialList: &mut allow_credentials.native,
+            pAllowCredentialList: match &mut allow_credentials {
+                None => std::ptr::null_mut(),
+                Some(l) => &mut l.native,
+            },
             dwCredLargeBlobOperation: 0,
             cbCredLargeBlob: 0,
             pbCredLargeBlob: std::ptr::null_mut(),
